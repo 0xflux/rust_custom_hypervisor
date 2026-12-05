@@ -35,7 +35,7 @@ use wdk_sys::{
 use crate::{
     ept::EptTables,
     globals::GLOBALS,
-    vmx::{start_vmx, stop_vmx},
+    vmx::{launch_vm, start_vmx, stop_vmx},
 };
 
 mod ept;
@@ -105,6 +105,8 @@ pub unsafe extern "system" fn driver_entry(
             "[+] Filled guest page tables with 0xF4. Addr 0: {:#X}",
             unsafe { *(p_guest_mem as *mut u8) }
         );
+
+        launch_vm(0, unsafe { (*p_tables).p_eptp as _ });
     }
 
     status

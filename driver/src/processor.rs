@@ -1,7 +1,7 @@
 use core::{arch::asm, ffi::c_void};
 
 use wdk::println;
-use wdk_sys::{BOOLEAN, FALSE};
+use wdk_sys::{BOOLEAN, FALSE, ULONG_PTR};
 
 use crate::{
     error::{
@@ -114,6 +114,13 @@ pub fn vm_launch() {
     }
 }
 
+#[inline(always)]
+pub fn vm_resume() {
+    unsafe {
+        asm!("VMRESUME",);
+    }
+}
+
 /// This instruction marks the current-VMCS pointer valid and loads it with the physical address in the instruction operand.
 /// The instruction fails if its operand is not properly aligned, sets unsupported physical-address bits, or is equal to the
 /// VMXON pointer. In addition, this instruction fails if the 32 bits in memory referenced by the operand do not match the VMCS
@@ -136,6 +143,23 @@ pub fn vmptrld(physical_address: *const u64) -> Result<()> {
 
 pub fn load_vmcs(guest_state: &VirtualMachineState) -> Result<()> {
     vmptrld(&guest_state.get_physical_address_vmcs_region())
+}
+
+#[inline(always)]
+pub fn vmx_vmwrite(field: u64, value: u64) -> Result<()> {
+    let rflags: u64;
+    unsafe {
+        asm!(
+            "vmwrite {f}, {v}",
+            "pushfq",
+            "pop {0}",
+            out(reg) rflags,
+            f = in(reg) field,
+            v = in(reg) value,
+        )
+    }
+
+    instruction_has_vmx_error(rflags)
 }
 
 /// Store Pointer to Virtual-Machine Control Structure
@@ -209,7 +233,7 @@ fn wrmsr(msr: u32, value: u64) {
     }
 }
 
-pub fn rdmsr(input: i32) -> u64 {
+pub fn read_msr(input: i32) -> u64 {
     let lo: u32;
     let hi: u32;
 
@@ -219,11 +243,7 @@ pub fn rdmsr(input: i32) -> u64 {
              options(nostack));
     }
 
-    let msr_read = ((hi as u64) << 32) | lo as u64;
-
-    println!("[i] MSR read result: {msr_read:b}");
-
-    msr_read
+    ((hi as u64) << 32) | lo as u64
 }
 
 pub fn is_vmx_supported() -> BOOLEAN {
@@ -254,7 +274,7 @@ pub fn is_vmx_supported() -> BOOLEAN {
 
     println!("[i] VMX Support: {vmx}");
 
-    let mut msr_read = rdmsr(MSR_IA32_FEATURE_CONTROL as _);
+    let mut msr_read = read_msr(MSR_IA32_FEATURE_CONTROL as _);
 
     /*
     typedef union _IA32_FEATURE_CONTROL_MSR
@@ -350,4 +370,39 @@ pub fn print_cpu_id() {
 
     let s = str::from_utf8(&sys_type).unwrap_or("unknown");
     println!("[i] CPU ID: {s:?}");
+}
+
+#[inline]
+pub fn __readcr0() -> ULONG_PTR {
+    let val: u64;
+    unsafe { asm!("mov {}, cr0", out(reg) val, options(nomem, nostack)) };
+    val as ULONG_PTR
+}
+
+#[inline]
+pub fn __readcr2() -> ULONG_PTR {
+    let val: u64;
+    unsafe { asm!("mov {}, cr2", out(reg) val, options(nomem, nostack)) };
+    val as ULONG_PTR
+}
+
+#[inline]
+pub fn __readcr3() -> ULONG_PTR {
+    let val: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) val, options(nomem, nostack)) };
+    val as ULONG_PTR
+}
+
+#[inline]
+pub fn __readcr4() -> ULONG_PTR {
+    let val: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) val, options(nomem, nostack)) };
+    val as ULONG_PTR
+}
+
+#[inline]
+pub fn __readcr8() -> ULONG_PTR {
+    let val: u64;
+    unsafe { asm!("mov {}, cr8", out(reg) val, options(nomem, nostack)) };
+    val as ULONG_PTR
 }

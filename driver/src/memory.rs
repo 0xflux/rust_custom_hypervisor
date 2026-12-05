@@ -15,7 +15,7 @@ use wdk_sys::{
 
 use crate::{
     memory::AllocationType::Freed,
-    processor::{Ia32VmxBasicMsr, MSR_IA32_VMX_BASIC, rdmsr, vmptrld, vmx_on},
+    processor::{Ia32VmxBasicMsr, MSR_IA32_VMX_BASIC, read_msr, vmptrld, vmx_on},
 };
 
 const VMX_ON_SIZE: usize = 4096;
@@ -256,7 +256,7 @@ pub fn allocate_vmx_region(
         // between the execution of VMXON and VMXOFF on that logical processor. Doing otherwise may lead
         // to unpredictable behavior.
         //
-        let vmx_basic_msr = Ia32VmxBasicMsr::new(rdmsr(MSR_IA32_VMX_BASIC));
+        let vmx_basic_msr = Ia32VmxBasicMsr::new(read_msr(MSR_IA32_VMX_BASIC));
         println!("[i] MSR_IA32_VMX_BASIC: {vmx_basic_msr:?}");
 
         core::ptr::write(
