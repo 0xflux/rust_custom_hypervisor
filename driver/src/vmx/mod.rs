@@ -2,7 +2,10 @@ use core::{
     arch::{asm, naked_asm},
     ffi::c_void,
     ptr::null_mut,
-    sync::atomic::Ordering::{self, SeqCst},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{self, SeqCst},
+    },
 };
 
 use alloc::{boxed::Box, format, vec::Vec};
@@ -27,7 +30,7 @@ use crate::{
     },
     processor::{
         __readcr0, __readcr3, __readcr4, clear_vmcs_state, enable_vmx_operation, is_vmx_supported,
-        load_vmcs, print_cpu_id, read_msr, vm_launch, vmx_vmwrite,
+        load_vmcs, print_cpu_id, read_msr, vm_launch, vmx_vmread, vmx_vmwrite,
     },
     vmx::{
         SegRegs::{CS, DS, ES, FS, GS, LDTR, SS, TR},
@@ -56,6 +59,15 @@ mod vmexit;
 
 static mut G_STACK_POINTER_FOR_RETURNING: u64 = 0;
 static mut G_BASE_POINTER_FOR_RETURNING: u64 = 0;
+
+const VMX_NOT_RECORDED: u64 = u64::MAX;
+const VMX_READ_FAILED: u64 = u64::MAX - 1;
+#[unsafe(no_mangle)]
+static VMX_LAUNCH_RFLAGS: AtomicU64 = AtomicU64::new(VMX_NOT_RECORDED);
+#[unsafe(no_mangle)]
+static VMX_LAUNCH_ERROR: AtomicU64 = AtomicU64::new(VMX_NOT_RECORDED);
+#[unsafe(no_mangle)]
+static VMX_FIRST_EXIT_REASON: AtomicU64 = AtomicU64::new(VMX_NOT_RECORDED);
 
 const VMM_STACK_SIZE: u64 = 0x8000;
 
@@ -940,7 +952,15 @@ pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
     asm_save_state_for_vmx();
 
     println!("[i] Executing VMLAUNCH");
-    vm_launch();
+    VMX_LAUNCH_RFLAGS.store(VMX_NOT_RECORDED, SeqCst);
+    VMX_LAUNCH_ERROR.store(VMX_NOT_RECORDED, SeqCst);
+    VMX_FIRST_EXIT_REASON.store(VMX_NOT_RECORDED, SeqCst);
+    let rflags = vm_launch();
+    VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
+    if rflags & 0x40 != 0 {
+        let error = vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64);
+        VMX_LAUNCH_ERROR.store(error.unwrap_or(VMX_READ_FAILED), SeqCst);
+    }
 
     //
     // If vm_launch failed we should not get here..

@@ -108,10 +108,12 @@ pub fn vmx_on(physical_addr: *mut *mut c_void) -> Result<()> {
 }
 
 #[inline(always)]
-pub fn vm_launch() {
+pub fn vm_launch() -> u64 {
+    let rflags: u64;
     unsafe {
-        asm!("VMLAUNCH",);
+        asm!("vmlaunch", "pushfq", "pop {}", out(reg) rflags);
     }
+    rflags
 }
 
 #[inline(always)]
@@ -143,6 +145,23 @@ pub fn vmptrld(physical_address: *const u64) -> Result<()> {
 
 pub fn load_vmcs(guest_state: &VirtualMachineState) -> Result<()> {
     vmptrld(&guest_state.get_physical_address_vmcs_region())
+}
+
+#[inline(always)]
+pub fn vmx_vmread(field: u64) -> Option<u64> {
+    let mut value = 0u64;
+    let rflags: u64;
+    unsafe {
+        asm!(
+            "vmread {value}, {field}",
+            "pushfq",
+            "pop {rflags}",
+            field = in(reg) field,
+            value = inout(reg) value,
+            rflags = lateout(reg) rflags,
+        );
+    }
+    (rflags & 0x41 == 0).then_some(value)
 }
 
 #[inline(always)]

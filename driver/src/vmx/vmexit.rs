@@ -4,6 +4,8 @@ use wdk::println;
 
 use crate::processor::vm_resume;
 
+use super::{VMCS_FIELDS, VMX_FIRST_EXIT_REASON, VMX_NOT_RECORDED, VMX_READ_FAILED};
+
 const EXIT_REASON_EXCEPTION_NMI: u32 = 0;
 const EXIT_REASON_EXTERNAL_INTERRUPT: u32 = 1;
 const EXIT_REASON_TRIPLE_FAULT: u32 = 2;
@@ -85,6 +87,15 @@ pub extern "C" fn asm_vmexit_handler() {
         "PUSH RCX",
         "PUSH RAX",
 
+        // get the first exit before calling Rust or tryin VMRESUME
+        "mov eax, {exit_reason_field}",
+        "vmread rdx, rax",
+        "ja 2f",
+        "mov rdx, {read_failed}",
+        "2:",
+        "mov rax, {not_recorded}",
+        "lock cmpxchg [rip + {first_exit_reason}], rdx",
+
         "MOV RCX, RSP",
         "SUB RSP, 0x28",
 
@@ -115,6 +126,10 @@ pub extern "C" fn asm_vmexit_handler() {
         "JMP {resume_instruction}",
         handler = sym main_vm_exit_handler,
         resume_instruction = sym vm_resume_instruction,
+        exit_reason_field = const VMCS_FIELDS::VM_EXIT_REASON as u32,
+        first_exit_reason = sym VMX_FIRST_EXIT_REASON,
+        not_recorded = const VMX_NOT_RECORDED as i64,
+        read_failed = const VMX_READ_FAILED as i64,
     )
 }
 
