@@ -160,6 +160,7 @@ struct SegmetnSelector {
     base: ULONG64,
 }
 
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 struct SegmentDescriptor {
     limit0: USHORT,
@@ -730,12 +731,14 @@ fn get_segment_descriptor(
     gdt_base: PUCHAR,
 ) -> BOOLEAN {
     unsafe {
-        let mut p_seg_desc: *mut SegmentDescriptor = null_mut();
         if selector & 4 != 0 {
             return FALSE as _;
         }
 
-        p_seg_desc = (gdt_base as *const u8).add((selector & !0x7) as usize) as _;
+        let p_seg_desc = gdt_base
+            .cast_const()
+            .add((selector & !0x7) as usize)
+            .cast::<SegmentDescriptor>();
         segment_selector.sel = selector;
         segment_selector.base = u64::from((*p_seg_desc).base0)
             | (u64::from((*p_seg_desc).base1) << 16)
@@ -745,11 +748,11 @@ fn get_segment_descriptor(
         segment_selector.attributes.0 =
             u16::from((*p_seg_desc).attr0) | (u16::from((*p_seg_desc).limit1attr1 & 0xf0) << 4);
 
-        if (*p_seg_desc).attr0 & 0x10 == 0 {
-            // LA_ACCESSED
-            // this is a TSS or callgate etc, save the base high part
-            let tmp: u64 = (p_seg_desc as *mut u8).add(8) as u64;
-            segment_selector.base = (segment_selector.base & 0xffffffff) | (tmp << 32);
+        if matches!((*p_seg_desc).attr0 & 0x1f, 0x2 | 0x9 | 0xb) {
+            // A 64-bit LDT or TSS descriptor stores base bits 63:32
+            // in the first four bytes of thye seconmd 8-byte slot
+            let base_high = p_seg_desc.add(1).cast::<u32>().read_unaligned();
+            segment_selector.base |= u64::from(base_high) << 32;
         }
 
         if segment_selector.attributes.g() {
@@ -957,19 +960,26 @@ pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
     VMX_FIRST_EXIT_REASON.store(VMX_NOT_RECORDED, SeqCst);
     let rflags = vm_launch();
     VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
-    if rflags & 0x40 != 0 {
-        let error = vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64);
-        VMX_LAUNCH_ERROR.store(error.unwrap_or(VMX_READ_FAILED), SeqCst);
-    }
+    let error = if rflags & 0x40 != 0 {
+        vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64).unwrap_or(VMX_READ_FAILED)
+    } else {
+        VMX_NOT_RECORDED
+    };
+    VMX_LAUNCH_ERROR.store(error, SeqCst);
+    let first_exit = VMX_FIRST_EXIT_REASON.load(SeqCst);
 
     //
     // If vm_launch failed we should not get here..
     //
     unsafe {
-        asm!("VMXOFF");
-    }
-    unsafe {
-        DbgBreakPointWithStatus(STATUS_UNSUCCESSFUL as _);
+        asm!(
+            "vmxoff",
+            "int3",
+            in("ecx") STATUS_UNSUCCESSFUL as u32,
+            in("rdx") rflags,
+            in("r8") error,
+            in("r9") first_exit,
+        );
     }
     return STATUS_REQUEST_ABORTED;
 }
