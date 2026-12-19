@@ -4,7 +4,8 @@ use alloc::boxed::Box;
 use bitfield::bitfield;
 use wdk::{paged_code, println};
 use wdk_sys::{
-    NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS,
+    NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, POOL_FLAG_NON_PAGED_EXECUTE,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS,
     ntddk::{ExAllocatePool2, ExFreePoolWithTag},
 };
 
@@ -229,7 +230,7 @@ impl EptTables {
         let guest_sz_bytes: u64 = (num_pages * PAGE_SIZE) as _;
         let p_guest_memory = unsafe {
             ExAllocatePool2(
-                POOL_FLAG_NON_PAGED as _,
+                POOL_FLAG_NON_PAGED_EXECUTE as _,
                 guest_sz_bytes,
                 POOL_TAG_HYPERVISOR,
             )

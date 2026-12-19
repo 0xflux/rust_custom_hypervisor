@@ -4,25 +4,26 @@ use core::{
     ptr::null_mut,
     sync::atomic::{
         AtomicU64,
-        Ordering::{self, SeqCst},
+        Ordering::SeqCst,
     },
 };
 
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use anyhow::{Result, ensure};
 use bitfield::bitfield;
-use wdk::{paged_code, println};
+use wdk::{nt_success, paged_code, println};
 use wdk_sys::{
-    _POOL_TYPE::NonPagedPool, BOOLEAN, FALSE, KAFFINITY, NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, PUCHAR, STATUS_INVALID_PARAMETER, STATUS_MEMORY_NOT_ALLOCATED, STATUS_NOT_SUPPORTED, STATUS_REQUEST_ABORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32, ULONG64, USHORT, ntddk::{
-        DbgBreakPointWithStatus, ExAllocatePool2, KeQueryActiveProcessorCount,
-        KeSetSystemAffinityThread, MmAllocateNonCachedMemory,
+    BOOLEAN, FALSE, KAFFINITY, NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, PUCHAR,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    STATUS_REQUEST_ABORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32, ULONG64,
+    USHORT, ntddk::{
+        ExAllocatePool2, KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx,
+        KeSetSystemAffinityThreadEx, MmAllocateNonCachedMemory,
     },
 };
 
 use crate::{
     POOL_TAG_HYPERVISOR,
-    ept::EptTables,
-    error::HypervisorError::{self, InvalidPtr},
     globals::GLOBALS,
     memory::{
         AllocationType, VirtualMachineState, VmxRegionTypeForAllocation, allocate_vmx_region,
@@ -30,7 +31,7 @@ use crate::{
     },
     processor::{
         __readcr0, __readcr3, __readcr4, clear_vmcs_state, enable_vmx_operation, is_vmx_supported,
-        load_vmcs, print_cpu_id, read_msr, vm_launch, vmx_vmread, vmx_vmwrite,
+        load_vmcs, print_cpu_id, read_msr, vmx_vmread, vmx_vmwrite,
     },
     vmx::{
         SegRegs::{CS, DS, ES, FS, GS, LDTR, SS, TR},
@@ -44,21 +45,18 @@ use crate::{
             GUEST_SYSENTER_EIP, GUEST_SYSENTER_ESP, HOST_CR0, HOST_CR3, HOST_CR4, HOST_CS_SELECTOR,
             HOST_DS_SELECTOR, HOST_ES_SELECTOR, HOST_FS_BASE, HOST_FS_SELECTOR, HOST_GDTR_BASE,
             HOST_GS_BASE, HOST_GS_SELECTOR, HOST_IA32_SYSENTER_CS, HOST_IA32_SYSENTER_EIP,
-            HOST_IA32_SYSENTER_ESP, HOST_IDTR_BASE, HOST_RIP, HOST_RSP, HOST_SS_SELECTOR,
+            HOST_IA32_SYSENTER_ESP, HOST_IDTR_BASE, HOST_RIP, HOST_SS_SELECTOR,
             HOST_TR_BASE, HOST_TR_SELECTOR, PAGE_FAULT_ERROR_CODE_MASK,
             PAGE_FAULT_ERROR_CODE_MATCH, PIN_BASED_VM_EXEC_CONTROL, SECONDARY_VM_EXEC_CONTROL,
             TSC_OFFSET, TSC_OFFSET_HIGH, VM_ENTRY_CONTROLS, VM_ENTRY_INTR_INFO_FIELD,
             VM_ENTRY_MSR_LOAD_COUNT, VM_EXIT_CONTROLS, VM_EXIT_MSR_LOAD_COUNT,
             VM_EXIT_MSR_STORE_COUNT, VMCS_LINK_POINTER,
         },
-        vmexit::asm_vmexit_handler,
+        vmexit::{EXIT_REASON_HLT, VM_EXIT_RETURN, asm_vmexit_handler, launch_guest},
     },
 };
 
 mod vmexit;
-
-static mut G_STACK_POINTER_FOR_RETURNING: u64 = 0;
-static mut G_BASE_POINTER_FOR_RETURNING: u64 = 0;
 
 const VMX_NOT_RECORDED: u64 = u64::MAX;
 const VMX_READ_FAILED: u64 = u64::MAX - 1;
@@ -172,41 +170,6 @@ struct SegmentDescriptor {
 }
 
 #[unsafe(naked)]
-extern "C" fn asm_save_state_for_vmx() {
-    naked_asm!(
-        "mov [rip + {stack}], rsp",
-        "mov [rip + {base}], rbp",
-        "ret",
-        stack = sym G_STACK_POINTER_FOR_RETURNING,
-        base = sym G_BASE_POINTER_FOR_RETURNING,
-    )
-}
-
-#[unsafe(naked)]
-extern "C" fn asm_vmx_off_and_restore_state() {
-    naked_asm!(
-        "VMXOFF",
-        "mov rsp, [rip + {stack}]",
-        "mov rbp, [rip + {base}]",
-        // make rsp point to a correct return point
-        "add rsp, 8",
-        // return true
-        "xor rax, rax",
-        "mov rax, 1",
-        // return section
-        // TODO this must match the disasm of the end of LaunchVm fn
-        // which may be .. challenging with the compiler
-        "mov rbx, [rsp + 28h + 8h]",
-        "mov rsi, [rsp + 28h + 10h]",
-        "add rsp, 020h",
-        "pop rdi",
-        "ret",
-        stack = sym G_STACK_POINTER_FOR_RETURNING,
-        base = sym G_BASE_POINTER_FOR_RETURNING,
-    )
-}
-
-#[unsafe(naked)]
 extern "C" fn get_gdt_base() -> u64 {
     naked_asm!(
         // we can use the shadow space for this..
@@ -288,9 +251,10 @@ extern "C" fn get_idt_limit() -> u64 {
     )
 }
 
+
 #[unsafe(naked)]
 extern "C" fn get_rflags() -> u64 {
-    naked_asm!("pushfq", "pop rax", "ret",)
+    naked_asm!("pushfq", "pop rax", "ret");
 }
 
 const MSR_IA32_SYSENTER_CS: u32 = 0x174;
@@ -492,7 +456,7 @@ bitfield! {
     pub u32, high, set_high: 63, 32;
 }
 
-fn set_up_vmcs(vm_state: &VirtualMachineState) -> Result<()> {
+fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
     //
     // configure host Segment Registers
     //
@@ -536,17 +500,17 @@ fn set_up_vmcs(vm_state: &VirtualMachineState) -> Result<()> {
     vmx_vmwrite(VM_ENTRY_INTR_INFO_FIELD as _, 0)?;
 
     //
-    // configure Segment Registers based on the GDT base address for our Host (When VM-Exit occurs).
+    // Initialise the guest segment state from the current GDT
     //
-    let mut gdt_base = get_gdt_base();
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, ES as _, get_es() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, CS as _, get_cs() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, SS as _, get_ss() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, DS as _, get_ds() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, FS as _, get_fs() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, GS as _, get_gs() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, LDTR as _, get_ldtr() as _)?;
-    fill_guest_selector_data(&raw mut gdt_base as *mut _, TR as _, get_tr() as _)?;
+    let gdt_base = get_gdt_base() as PUCHAR;
+    fill_guest_selector_data(gdt_base, ES as _, get_es() as _)?;
+    fill_guest_selector_data(gdt_base, CS as _, get_cs() as _)?;
+    fill_guest_selector_data(gdt_base, SS as _, get_ss() as _)?;
+    fill_guest_selector_data(gdt_base, DS as _, get_ds() as _)?;
+    fill_guest_selector_data(gdt_base, FS as _, get_fs() as _)?;
+    fill_guest_selector_data(gdt_base, GS as _, get_gs() as _)?;
+    fill_guest_selector_data(gdt_base, LDTR as _, get_ldtr() as _)?;
+    fill_guest_selector_data(gdt_base, TR as _, get_tr() as _)?;
 
     vmx_vmwrite(GUEST_FS_BASE as _, read_msr(MSR_FS_BASE as _))?;
     vmx_vmwrite(GUEST_GS_BASE as _, read_msr(MSR_GS_BASE as _))?;
@@ -666,25 +630,9 @@ fn set_up_vmcs(vm_state: &VirtualMachineState) -> Result<()> {
     // RIP and RSP for host when VMRESUME/VMXOFF, RIP=our handler, RSP=the stack we created
     //
 
-    {
-        let p_guest_mem = GLOBALS.ept_tables.load(Ordering::SeqCst);
-        ensure!(!p_guest_mem.is_null(), "guest memory was null");
-        // todo for a real-world example, it should point to a different writeable address
-        // these should not be the same..?
-        vmx_vmwrite(GUEST_RSP as _, p_guest_mem as _)?;
-        vmx_vmwrite(GUEST_RIP as _, p_guest_mem as _)?;
-    }
-
-    vmx_vmwrite(
-        HOST_RSP as _,
-        vm_state
-            .get_vmm_stack_address()
-            .ok_or(HypervisorError::InvalidPtr(Some(
-                "no vmm stack address".into(),
-            )))? as u64
-            + VMM_STACK_SIZE
-            - 1,
-    )?;
+    vmx_vmwrite(GUEST_RSP as _, guest_address)?;
+    vmx_vmwrite(GUEST_RIP as _, guest_address)?;
+    vmx_vmwrite(VMCS_FIELDS::HOST_RSP as _, host_stack_top)?;
     vmx_vmwrite(HOST_RIP as _, asm_vmexit_handler as *const () as u64)?;
     Ok(())
 }
@@ -700,13 +648,16 @@ fn adjust_controls(mut ctl: u32, msr: u32) -> u32 {
 
 fn fill_guest_selector_data(gdt_base: PUCHAR, seg_reg: u32, selector: u16) -> Result<()> {
     let mut segment_selector = SegmetnSelector::default();
-    let _ = get_segment_descriptor(&mut segment_selector, selector, gdt_base);
-    let [low, high] = segment_selector.attributes.0.to_le_bytes();
-    let mut access_rights: ULONG = ULONG::from(low) | (ULONG::from(high & 0x0f) << 12);
-
-    if selector == 0 {
-        access_rights |= 0x10000;
-    }
+    let access_rights: ULONG = if selector & !0x3 == 0 {
+        0x10000
+    } else {
+        ensure!(
+            get_segment_descriptor(&mut segment_selector, selector, gdt_base) != FALSE as BOOLEAN,
+            "could not read guest segment descriptor for selector {selector:#06x}"
+        );
+        let [low, high] = segment_selector.attributes.0.to_le_bytes();
+        ULONG::from(low) | (ULONG::from(high & 0x0f) << 12)
+    };
 
     vmx_vmwrite(GUEST_ES_SELECTOR as u64 + seg_reg as u64 * 2, selector as _)?;
     vmx_vmwrite(
@@ -764,6 +715,15 @@ fn get_segment_descriptor(
     }
 }
 
+// VMXON and VMXOFF must run on the processor that owns the VMX regions
+struct ProcessorAffinity(KAFFINITY);
+
+impl Drop for ProcessorAffinity {
+    fn drop(&mut self) {
+        unsafe { KeRevertToUserAffinityThreadEx(self.0) };
+    }
+}
+
 pub fn start_vmx() -> NTSTATUS {
     paged_code!();
 
@@ -774,25 +734,28 @@ pub fn start_vmx() -> NTSTATUS {
         return STATUS_NOT_SUPPORTED;
     }
 
-    let processor_count = unsafe { KeQueryActiveProcessorCount(null_mut()) };
-    println!("[i] Processor count: {processor_count}");
-
-    if processor_count == 0 {
+    let active_processors = unsafe { KeQueryActiveProcessors() };
+    if active_processors == 0 {
         println!("[-] Invalid processor count, got 0.");
         return STATUS_UNSUCCESSFUL;
     }
+    println!("[i] Processor count: {}", active_processors.count_ones());
 
-    //
-    // Each processor needs its own region, reserve memory for `processor_count` slots,
-    // this can then be stored into the globals
-    //
-    let mut porocessor_regions: Vec<VirtualMachineState> =
-        Vec::with_capacity(processor_count as usize);
-    unsafe { porocessor_regions.set_len(processor_count as _) };
+    // Keep VMX regions indexed by processor ID, as in InitiateVmx
+    let processor_slots = KAFFINITY::BITS - active_processors.leading_zeros();
+    let mut processor_regions = Vec::new();
+    if processor_regions.try_reserve_exact(processor_slots as usize).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    processor_regions.resize_with(processor_slots as usize, VirtualMachineState::default);
 
-    for i in 0..processor_count {
-        let affinity_mask = 2u64.pow(i);
-        unsafe { KeSetSystemAffinityThread(affinity_mask) };
+    let mut status = STATUS_SUCCESS;
+    for (i, vm_state) in processor_regions.iter_mut().enumerate() {
+        let affinity_mask = 1u64 << i;
+        if active_processors & affinity_mask == 0 {
+            continue;
+        }
+        let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(affinity_mask) });
 
         println!("==============================================================");
         println!("[i] Current thread is executing in {i}th logical processor.");
@@ -800,13 +763,14 @@ pub fn start_vmx() -> NTSTATUS {
         enable_vmx_operation();
         println!("[+] VMX Operation enabled.");
 
-        let Some(vm_state) = porocessor_regions.get_mut(i as usize) else {
-            println!("[-] Processor region size mismatch. Something went wrong...?");
-            return STATUS_UNSUCCESSFUL;
-        };
-
-        allocate_vmx_region(vm_state, VmxRegionTypeForAllocation::VmxOn);
-        allocate_vmx_region(vm_state, VmxRegionTypeForAllocation::Vmcs);
+        status = allocate_vmx_region(vm_state, VmxRegionTypeForAllocation::VmxOn);
+        if !nt_success(status) {
+            break;
+        }
+        status = allocate_vmx_region(vm_state, VmxRegionTypeForAllocation::Vmcs);
+        if !nt_success(status) {
+            break;
+        }
 
         println!(
             "[i] VMCS Region is allocated at (virtual) {:p}, (physical) {:p}",
@@ -820,72 +784,40 @@ pub fn start_vmx() -> NTSTATUS {
         );
     }
 
-    //
-    // Only store the globals once we are set up correctly; raii should manage the failure state
-    // on return if anything above went wrong
-    //
-    GLOBALS.processor_counts.store(processor_count, SeqCst);
-
-    let p_porocessor_regions = Box::into_raw(Box::new(porocessor_regions));
-    GLOBALS.guest_state.store(p_porocessor_regions, SeqCst);
-
-    GLOBALS.vmx_enabled.store(true, SeqCst);
-
-    STATUS_SUCCESS
+    // Keep the regions alive through VMXOFF, including on partial startup.
+    GLOBALS.guest_state.store(Box::into_raw(Box::new(processor_regions)), SeqCst);
+    if !nt_success(status) {
+        stop_vmx();
+    }
+    status
 }
 
 pub fn stop_vmx() {
     println!("[i] Stopping VMX..");
 
-    if !GLOBALS.vmx_enabled.load(SeqCst) {
-        println!("[-] VMX was not enabled.");
+    let state = GLOBALS.guest_state.swap(null_mut(), SeqCst);
+    if state.is_null() {
         return;
     }
-
-    let processor_count = GLOBALS.processor_counts.load(SeqCst);
-
-    for i in 0..processor_count {
-        let affinity_mask = 2u64.pow(i);
-        unsafe { KeSetSystemAffinityThread(affinity_mask) };
-
-        println!("==============================================================");
-        println!("[i] Current thread is executing in {i}th logical processor.");
-
-        unsafe {
-            asm!("vmxoff");
-        };
-    }
-
-    {
-        let ptr = GLOBALS.guest_state.load(SeqCst);
-        if !ptr.is_null() {
-            drop(unsafe { Box::from_raw(ptr) });
-            GLOBALS.guest_state.store(null_mut(), SeqCst);
+    let processor_regions = unsafe { Box::from_raw(state) };
+    for (i, entry) in processor_regions.iter().enumerate() {
+        if entry.get_virtual_address_vmxon_region().is_null() {
+            continue;
         }
+        let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(1u64 << i) });
+        unsafe { asm!("vmxoff") };
     }
-
-    GLOBALS.vmx_enabled.store(false, SeqCst);
 }
 
 // TODO thread safety mut access for guest_state[i]?
-pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
+pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     println!("================================================");
     println!("Launching VM!");
 
-    let affinity_mask: KAFFINITY = 2u64.pow(processor_id);
-    unsafe { KeSetSystemAffinityThread(affinity_mask) };
-
+    let Some(affinity_mask) = 1u64.checked_shl(processor_id) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     paged_code!();
-
-    //
-    // Allocate stack for the VM Exit handler
-    //
-    let vmm_stack_va =
-        unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED as _, VMM_STACK_SIZE, POOL_TAG_HYPERVISOR) };
-    if vmm_stack_va.is_null() {
-        println!("[-] Failed to allocate vmm stack.");
-        return STATUS_MEMORY_NOT_ALLOCATED;
-    }
 
     let state = GLOBALS.guest_state.load(SeqCst);
     if state.is_null() {
@@ -896,17 +828,28 @@ pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
     let Some(entry) = unsafe { &mut *state }.get_mut(processor_id as usize) else {
         return STATUS_INVALID_PARAMETER;
     };
+    if entry.get_virtual_address_vmxon_region().is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(affinity_mask) });
 
-    // Memory is already zeroed, no need to repeat
+    //
+    // Allocate stack for the VM Exit handler
+    //
+    let vmm_stack_va =
+        unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED as _, VMM_STACK_SIZE, POOL_TAG_HYPERVISOR) };
+    if vmm_stack_va.is_null() {
+        println!("[-] Failed to allocate vmm stack.");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // Memory is already zeroed, no need to repeat.
     entry.set_vmm_stack_address(vmm_stack_va as _, AllocationType::Pool);
+    // Reserve an aligned slot at the top for launch_guest's saved Windows RSP.
+    let host_stack_top = vmm_stack_va as u64 + VMM_STACK_SIZE - 16;
 
     //
     // Allocate memory for the MSR bitmap
     //
-
-    // Note, in case of BSODs in the future, this is likely not contiguous - the blog uses this fn so
-    // lets go with it, but we are getting its physical address which makes me think maybe this should
-    // be contiguous?
     let p_bitmap = unsafe { MmAllocateNonCachedMemory(PAGE_SIZE as _) };
     if p_bitmap.is_null() {
         println!("[-] Failed to allocate msr bitmap");
@@ -925,7 +868,6 @@ pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
         println!("[-] Failed to find physical address of msr bitmap");
         return STATUS_INVALID_PARAMETER;
     }
-
     entry.set_msr_physical(physical_msr as _);
 
     //
@@ -938,48 +880,43 @@ pub fn launch_vm(processor_id: u32, p_eptp: *const c_void) -> NTSTATUS {
     if let Err(e) = load_vmcs(entry) {
         println!("[-] Load vmcs error: {e:?}");
         return STATUS_UNSUCCESSFUL;
-    };
+    }
 
     println!("[i] Setting up VMCS.");
-    if let Err(e) = set_up_vmcs(&entry) {
-        println!("[-] !! Failed to set up VMCS. {e:?}");
-        unsafe {
-            asm!("VMXOFF");
-        }
-        unsafe {
-            DbgBreakPointWithStatus(STATUS_UNSUCCESSFUL as _);
-        }
+    if let Err(e) = set_up_vmcs(guest_address, host_stack_top) {
+        println!("[-] Failed to set up VMCS: {e:?}");
         return STATUS_REQUEST_ABORTED;
-    };
+    }
 
-    asm_save_state_for_vmx();
-
-    println!("[i] Executing VMLAUNCH");
     VMX_LAUNCH_RFLAGS.store(VMX_NOT_RECORDED, SeqCst);
     VMX_LAUNCH_ERROR.store(VMX_NOT_RECORDED, SeqCst);
     VMX_FIRST_EXIT_REASON.store(VMX_NOT_RECORDED, SeqCst);
-    let rflags = vm_launch();
-    VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
-    let error = if rflags & 0x40 != 0 {
-        vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64).unwrap_or(VMX_READ_FAILED)
-    } else {
-        VMX_NOT_RECORDED
-    };
-    VMX_LAUNCH_ERROR.store(error, SeqCst);
-    let first_exit = VMX_FIRST_EXIT_REASON.load(SeqCst);
+    println!("[i] Executing VMLAUNCH for the HLT guest");
 
-    //
-    // If vm_launch failed we should not get here..
-    //
-    unsafe {
-        asm!(
-            "vmxoff",
-            "int3",
-            in("ecx") STATUS_UNSUCCESSFUL as u32,
-            in("rdx") rflags,
-            in("r8") error,
-            in("r9") first_exit,
-        );
+    let outcome = launch_guest(host_stack_top);
+    if outcome & VM_EXIT_RETURN == 0 {
+        let rflags = outcome;
+        let error = if rflags & 0x40 != 0 {
+            vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64).unwrap_or(VMX_READ_FAILED)
+        } else {
+            VMX_NOT_RECORDED
+        };
+        VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
+        VMX_LAUNCH_ERROR.store(error, SeqCst);
+        unsafe { asm!("vmxoff") };
+        *entry = VirtualMachineState::default();
+        println!("[-] VM entry instruction failed: flags={rflags:#x}, error={error:#x}");
+        return STATUS_REQUEST_ABORTED;
     }
-    return STATUS_REQUEST_ABORTED;
+
+    unsafe { asm!("vmxoff") };
+    *entry = VirtualMachineState::default();
+    let exit_reason = outcome as u32;
+    if exit_reason != EXIT_REASON_HLT {
+        println!("[-] VM stopped on unexpected exit: {exit_reason:#x}");
+        return STATUS_REQUEST_ABORTED;
+    }
+
+    println!("[+] Guest HLT exit handled; VMX operation stopped");
+    STATUS_SUCCESS
 }

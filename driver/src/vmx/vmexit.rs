@@ -1,8 +1,6 @@
-use core::arch::naked_asm;
+use core::{arch::naked_asm, sync::atomic::Ordering::SeqCst};
 
-use wdk::println;
-
-use crate::processor::vm_resume;
+use crate::processor::{vmx_vmread, vmx_vmwrite};
 
 use super::{VMCS_FIELDS, VMX_FIRST_EXIT_REASON, VMX_NOT_RECORDED, VMX_READ_FAILED};
 
@@ -18,7 +16,7 @@ const EXIT_REASON_PENDING_VIRT_NMI: u32 = 8;
 const EXIT_REASON_TASK_SWITCH: u32 = 9;
 const EXIT_REASON_CPUID: u32 = 10;
 const EXIT_REASON_GETSEC: u32 = 11;
-const EXIT_REASON_HLT: u32 = 12;
+pub(super) const EXIT_REASON_HLT: u32 = 12;
 const EXIT_REASON_INVD: u32 = 13;
 const EXIT_REASON_INVLPG: u32 = 14;
 const EXIT_REASON_RDPMC: u32 = 15;
@@ -66,79 +64,165 @@ const EXIT_REASON_PML_FULL: u32 = 62;
 const EXIT_REASON_XSAVES: u32 = 63;
 const EXIT_REASON_XRSTORS: u32 = 64;
 const EXIT_REASON_PCOMMIT: u32 = 65;
+// VM_EXIT_REASON is 32 bits. This bit distinguishes a shutdown from VMfail flags.
+pub(super) const VM_EXIT_RETURN: u64 = 1 << 32;
+
+#[repr(C)]
+struct GuestRegisters {
+    rax: u64,
+    rcx: u64,
+    rdx: u64,
+    rbx: u64,
+    rsp: u64,
+    rbp: u64,
+    rsi: u64,
+    rdi: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+}
+
+#[derive(PartialEq, Eq)]
+enum ExitAction {
+    #[allow(dead_code)]
+    Resume,
+    Shutdown,
+}
+
+// https://rayanfam.com/topics/hypervisor-from-scratch-part-5/#saving-a-return-point
+#[unsafe(naked)]
+pub(super) extern "C" fn launch_guest(_host_stack_top: u64) -> u64 {
+    naked_asm!(
+        "pushfq",
+        "cli",
+        "push rbx",
+        "push rbp",
+        "push rsi",
+        "push rdi",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        // RCX is the VMCS HOST_RSP. Put the Windows continuation in its top slot.
+        "mov [rcx], rsp",
+        "vmlaunch",
+        "pushfq",
+        "pop rax",
+        "jmp {restore_host}",
+        restore_host = sym restore_host_frame,
+    );
+}
 
 #[unsafe(naked)]
-pub extern "C" fn asm_vmexit_handler() {
+pub(super) extern "C" fn asm_vmexit_handler() {
     naked_asm!(
-        "PUSH R15",
-        "PUSH R14",
-        "PUSH R13",
-        "PUSH R12",
-        "PUSH R11",
-        "PUSH R10",
-        "PUSH R9",
-        "PUSH R8",
-        "PUSH RDI",
-        "PUSH RSI",
-        "PUSH RBP",
-        "PUSH RBP",
-        "PUSH RBX",
-        "PUSH RDX",
-        "PUSH RCX",
-        "PUSH RAX",
+        "push r15",
+        "push r14",
+        "push r13",
+        "push r12",
+        "push r11",
+        "push r10",
+        "push r9",
+        "push r8",
+        "push rdi",
+        "push rsi",
+        "push rbp",
+        "push 0",
+        "push rbx",
+        "push rdx",
+        "push rcx",
+        "push rax",
 
-        // get the first exit before calling Rust or tryin VMRESUME
-        "mov eax, {exit_reason_field}",
-        "vmread rdx, rax",
-        "ja 2f",
-        "mov rdx, {read_failed}",
+        // HOST_RSP is 16-byte aligned
+        "mov rcx, rsp",
+        "sub rsp, 0x20",
+        "call {dispatch}",
+        "add rsp, 0x20",
+        "test rax, rax",
+        "jnz 2f",
+
+        "pop rax",
+        "pop rcx",
+        "pop rdx",
+        "pop rbx",
+        "add rsp, 8", // VMRESUME loads guest RSP from the VMCS
+        "pop rbp",
+        "pop rsi",
+        "pop rdi",
+        "pop r8",
+        "pop r9",
+        "pop r10",
+        "pop r11",
+        "pop r12",
+        "pop r13",
+        "pop r14",
+        "pop r15",
+        "vmresume",
+        // If VMRESUME fails return the flags instead of falling off the stub
+        "pushfq",
+        "pop rax",
+        "jmp 3f",
+
         "2:",
-        "mov rax, {not_recorded}",
-        "lock cmpxchg [rip + {first_exit_reason}], rdx",
-
-        "MOV RCX, RSP",
-        "SUB RSP, 0x28",
-
-        "CALL	{handler}",
-        "ADD RSP, 0x28",
-
-        "POP RAX",
-        "POP RCX",
-        "POP RDX",
-        "POP RBX",
-        // rsp
-        "POP RBP",
-        "POP RBP",
-        "POP RSI",
-        "POP RDI",
-        "POP R8",
-        "POP R9",
-        "POP R10",
-        "POP R11",
-        "POP R12",
-        "POP R13",
-        "POP R14",
-        "POP R15",
-
-        //  to avoid error in future functions
-        "SUB RSP, 0x100",
-
-        "JMP {resume_instruction}",
-        handler = sym main_vm_exit_handler,
-        resume_instruction = sym vm_resume_instruction,
-        exit_reason_field = const VMCS_FIELDS::VM_EXIT_REASON as u32,
-        first_exit_reason = sym VMX_FIRST_EXIT_REASON,
-        not_recorded = const VMX_NOT_RECORDED as i64,
-        read_failed = const VMX_READ_FAILED as i64,
-    )
+        "add rsp, {guest_frame_size}",
+        "3:",
+        "mov rsp, [rsp]",
+        "jmp {restore_host}",
+        dispatch = sym main_vmexit_handler,
+        guest_frame_size = const core::mem::size_of::<GuestRegisters>(),
+        restore_host = sym restore_host_frame,
+    );
 }
 
-extern "C" fn main_vm_exit_handler() {
-    println!("In main vmexit handler");
+#[unsafe(naked)]
+extern "C" fn restore_host_frame() {
+    naked_asm!(
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rdi",
+        "pop rsi",
+        "pop rbp",
+        "pop rbx",
+        "popfq",
+        "ret",
+    );
 }
 
-extern "C" fn vm_resume_instruction() {
-    println!("In vm_resume_instruction");
-    // this is VmResumeInstruction
-    vm_resume();
+extern "C" fn main_vmexit_handler(regs: &mut GuestRegisters) -> u64 {
+    let reason = vmx_vmread(VMCS_FIELDS::VM_EXIT_REASON as u64).unwrap_or(VMX_READ_FAILED);
+    let _ = VMX_FIRST_EXIT_REASON.compare_exchange(VMX_NOT_RECORDED, reason, SeqCst, SeqCst);
+    let shutdown = VM_EXIT_RETURN | u64::from(reason as u32);
+
+    if reason & (1 << 31) != 0 {
+        // Late VM-entry failures are not ordinary guest exits
+        return shutdown;
+    }
+    let Some(guest_rsp) = vmx_vmread(VMCS_FIELDS::GUEST_RSP as u64) else {
+        return VM_EXIT_RETURN | u64::from(u32::MAX);
+    };
+    regs.rsp = guest_rsp;
+
+    match dispatch_exit(reason as u16, regs) {
+        ExitAction::Resume => {
+            if regs.rsp != guest_rsp && vmx_vmwrite(VMCS_FIELDS::GUEST_RSP as u64, regs.rsp).is_err() {
+                return VM_EXIT_RETURN | u64::from(u32::MAX);
+            }
+            0
+        }
+        ExitAction::Shutdown => shutdown,
+    }
+}
+
+fn dispatch_exit(reason: u16, _regs: &mut GuestRegisters) -> ExitAction {
+    match u32::from(reason) {
+        EXIT_REASON_HLT => ExitAction::Shutdown,
+        _ => ExitAction::Shutdown,
+    }
 }

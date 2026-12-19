@@ -107,22 +107,6 @@ pub fn vmx_on(physical_addr: *mut *mut c_void) -> Result<()> {
     instruction_has_vmx_error(rflags)
 }
 
-#[inline(always)]
-pub fn vm_launch() -> u64 {
-    let rflags: u64;
-    unsafe {
-        asm!("vmlaunch", "pushfq", "pop {}", out(reg) rflags);
-    }
-    rflags
-}
-
-#[inline(always)]
-pub fn vm_resume() {
-    unsafe {
-        asm!("VMRESUME",);
-    }
-}
-
 /// This instruction marks the current-VMCS pointer valid and loads it with the physical address in the instruction operand.
 /// The instruction fails if its operand is not properly aligned, sets unsupported physical-address bits, or is equal to the
 /// VMXON pointer. In addition, this instruction fails if the 32 bits in memory referenced by the operand do not match the VMCS
@@ -233,10 +217,10 @@ pub fn clear_vmcs_state(guest_state: &VirtualMachineState) -> Result<()> {
 pub fn enable_vmx_operation() {
     unsafe {
         asm!(
-            "xor rax, rax",
-            "mov rax, cr4",
-            "or rax, 02000h",
-            "mov cr4, rax",
+            "mov {value}, cr4",
+            "or {value}, 0x2000",
+            "mov cr4, {value}",
+            value = out(reg) _,
         )
     }
 }

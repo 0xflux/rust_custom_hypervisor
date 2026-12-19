@@ -86,27 +86,30 @@ pub unsafe extern "system" fn driver_entry(
         if p_tables.is_null() {
             println!("[-] Invalid state of EPT Tables.");
             driver_exit(driver);
-            return status;
+            return STATUS_INVALID_PARAMETER;
         }
 
         let p_guest_mem = unsafe { (*p_tables).p_guest_memory };
         if p_guest_mem.is_null() {
             println!("[-] Invalid state of Guest Memory.");
             driver_exit(driver);
-            return status;
+            return STATUS_INVALID_PARAMETER;
         }
 
         let num_pages = unsafe { (*p_tables).guest_memory_num_pages };
-        for i in 0..((num_pages * PAGE_SIZE as usize) - 1) {
+        for i in 0..(num_pages * PAGE_SIZE as usize) {
             let tmp_asm: u8 = 0xF4;
-            unsafe { core::ptr::write_volatile((p_guest_mem as *mut u8).offset(i as _), tmp_asm) };
+            unsafe { core::ptr::write_volatile((p_guest_mem as *mut u8).add(i), tmp_asm) };
         }
         println!(
             "[+] Filled guest page tables with 0xF4. Addr 0: {:#X}",
             unsafe { *(p_guest_mem as *mut u8) }
         );
 
-        launch_vm(0, unsafe { (*p_tables).p_eptp as _ });
+        status = launch_vm(0, p_guest_mem as u64);
+        if !nt_success(status) {
+            driver_exit(driver);
+        }
     }
 
     status
