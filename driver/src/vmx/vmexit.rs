@@ -182,16 +182,8 @@ pub(super) extern "C" fn asm_vmexit_handler() {
 #[unsafe(naked)]
 extern "C" fn restore_host_frame() {
     naked_asm!(
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rdi",
-        "pop rsi",
-        "pop rbp",
-        "pop rbx",
-        "popfq",
-        "ret",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rdi", "pop rsi", "pop rbp", "pop rbx",
+        "popfq", "ret",
     );
 }
 
@@ -211,7 +203,9 @@ extern "C" fn main_vmexit_handler(regs: &mut GuestRegisters) -> u64 {
 
     match dispatch_exit(reason as u16, regs) {
         ExitAction::Resume => {
-            if regs.rsp != guest_rsp && vmx_vmwrite(VMCS_FIELDS::GUEST_RSP as u64, regs.rsp).is_err() {
+            if regs.rsp != guest_rsp
+                && vmx_vmwrite(VMCS_FIELDS::GUEST_RSP as u64, regs.rsp).is_err()
+            {
                 return VM_EXIT_RETURN | u64::from(u32::MAX);
             }
             0

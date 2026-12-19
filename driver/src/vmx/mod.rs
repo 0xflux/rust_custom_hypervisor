@@ -2,10 +2,7 @@ use core::{
     arch::{asm, naked_asm},
     ffi::c_void,
     ptr::null_mut,
-    sync::atomic::{
-        AtomicU64,
-        Ordering::SeqCst,
-    },
+    sync::atomic::{AtomicU64, Ordering::SeqCst},
 };
 
 use alloc::{boxed::Box, vec::Vec};
@@ -15,8 +12,9 @@ use wdk::{nt_success, paged_code, println};
 use wdk_sys::{
     BOOLEAN, FALSE, KAFFINITY, NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, PUCHAR,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
-    STATUS_REQUEST_ABORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32, ULONG64,
-    USHORT, ntddk::{
+    STATUS_REQUEST_ABORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32,
+    ULONG64, USHORT,
+    ntddk::{
         ExAllocatePool2, KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx,
         KeSetSystemAffinityThreadEx, MmAllocateNonCachedMemory,
     },
@@ -45,12 +43,11 @@ use crate::{
             GUEST_SYSENTER_EIP, GUEST_SYSENTER_ESP, HOST_CR0, HOST_CR3, HOST_CR4, HOST_CS_SELECTOR,
             HOST_DS_SELECTOR, HOST_ES_SELECTOR, HOST_FS_BASE, HOST_FS_SELECTOR, HOST_GDTR_BASE,
             HOST_GS_BASE, HOST_GS_SELECTOR, HOST_IA32_SYSENTER_CS, HOST_IA32_SYSENTER_EIP,
-            HOST_IA32_SYSENTER_ESP, HOST_IDTR_BASE, HOST_RIP, HOST_SS_SELECTOR,
-            HOST_TR_BASE, HOST_TR_SELECTOR, PAGE_FAULT_ERROR_CODE_MASK,
-            PAGE_FAULT_ERROR_CODE_MATCH, PIN_BASED_VM_EXEC_CONTROL, SECONDARY_VM_EXEC_CONTROL,
-            TSC_OFFSET, TSC_OFFSET_HIGH, VM_ENTRY_CONTROLS, VM_ENTRY_INTR_INFO_FIELD,
-            VM_ENTRY_MSR_LOAD_COUNT, VM_EXIT_CONTROLS, VM_EXIT_MSR_LOAD_COUNT,
-            VM_EXIT_MSR_STORE_COUNT, VMCS_LINK_POINTER,
+            HOST_IA32_SYSENTER_ESP, HOST_IDTR_BASE, HOST_RIP, HOST_SS_SELECTOR, HOST_TR_BASE,
+            HOST_TR_SELECTOR, PAGE_FAULT_ERROR_CODE_MASK, PAGE_FAULT_ERROR_CODE_MATCH,
+            PIN_BASED_VM_EXEC_CONTROL, SECONDARY_VM_EXEC_CONTROL, TSC_OFFSET, TSC_OFFSET_HIGH,
+            VM_ENTRY_CONTROLS, VM_ENTRY_INTR_INFO_FIELD, VM_ENTRY_MSR_LOAD_COUNT, VM_EXIT_CONTROLS,
+            VM_EXIT_MSR_LOAD_COUNT, VM_EXIT_MSR_STORE_COUNT, VMCS_LINK_POINTER,
         },
         vmexit::{EXIT_REASON_HLT, VM_EXIT_RETURN, asm_vmexit_handler, launch_guest},
     },
@@ -67,7 +64,7 @@ static VMX_LAUNCH_ERROR: AtomicU64 = AtomicU64::new(VMX_NOT_RECORDED);
 #[unsafe(no_mangle)]
 static VMX_FIRST_EXIT_REASON: AtomicU64 = AtomicU64::new(VMX_NOT_RECORDED);
 
-const VMM_STACK_SIZE: u64 = 0x8000;
+pub const VMM_STACK_SIZE: u64 = 0x8000;
 
 const MSR_IA32_DEBUGCTL: u32 = 0x1D9;
 
@@ -250,7 +247,6 @@ extern "C" fn get_idt_limit() -> u64 {
         "ret",
     )
 }
-
 
 #[unsafe(naked)]
 extern "C" fn get_rflags() -> u64 {
@@ -694,8 +690,8 @@ fn get_segment_descriptor(
         segment_selector.base = u64::from((*p_seg_desc).base0)
             | (u64::from((*p_seg_desc).base1) << 16)
             | (u64::from((*p_seg_desc).base2) << 24);
-        segment_selector.limit = u32::from((*p_seg_desc).limit0)
-            | (u32::from((*p_seg_desc).limit1attr1 & 0x0f) << 16);
+        segment_selector.limit =
+            u32::from((*p_seg_desc).limit0) | (u32::from((*p_seg_desc).limit1attr1 & 0x0f) << 16);
         segment_selector.attributes.0 =
             u16::from((*p_seg_desc).attr0) | (u16::from((*p_seg_desc).limit1attr1 & 0xf0) << 4);
 
@@ -744,7 +740,10 @@ pub fn start_vmx() -> NTSTATUS {
     // Keep VMX regions indexed by processor ID, as in InitiateVmx
     let processor_slots = KAFFINITY::BITS - active_processors.leading_zeros();
     let mut processor_regions = Vec::new();
-    if processor_regions.try_reserve_exact(processor_slots as usize).is_err() {
+    if processor_regions
+        .try_reserve_exact(processor_slots as usize)
+        .is_err()
+    {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     processor_regions.resize_with(processor_slots as usize, VirtualMachineState::default);
@@ -785,7 +784,9 @@ pub fn start_vmx() -> NTSTATUS {
     }
 
     // Keep the regions alive through VMXOFF, including on partial startup.
-    GLOBALS.guest_state.store(Box::into_raw(Box::new(processor_regions)), SeqCst);
+    GLOBALS
+        .guest_state
+        .store(Box::into_raw(Box::new(processor_regions)), SeqCst);
     if !nt_success(status) {
         stop_vmx();
     }
@@ -836,8 +837,13 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     //
     // Allocate stack for the VM Exit handler
     //
-    let vmm_stack_va =
-        unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED as _, VMM_STACK_SIZE, POOL_TAG_HYPERVISOR) };
+    let vmm_stack_va = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED as _,
+            VMM_STACK_SIZE,
+            POOL_TAG_HYPERVISOR,
+        )
+    };
     if vmm_stack_va.is_null() {
         println!("[-] Failed to allocate vmm stack.");
         return STATUS_INSUFFICIENT_RESOURCES;

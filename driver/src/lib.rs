@@ -62,7 +62,6 @@ pub unsafe extern "system" fn driver_entry(
 
     println!("[+] Driver initialised correctly.");
 
-    println!("[i] About to initialise EPT");
     status = EptTables::new();
     if !nt_success(status) {
         println!("[-] Failed to initialise EPT, failed with status: {status:#X}");
@@ -77,8 +76,6 @@ pub unsafe extern "system" fn driver_entry(
         return status;
     }
 
-    println!("");
-    println!("========================================================");
     println!("[+] VMX operation started successfully.");
 
     {
