@@ -1,16 +1,10 @@
-use core::{
-    ffi::c_void,
-    ptr::{null, null_mut},
-    sync::atomic::Ordering::SeqCst,
-};
+use core::{ffi::c_void, ptr::null_mut};
 
-use alloc::boxed::Box;
-use anyhow::ensure;
 use wdk::println;
 use wdk_sys::{
-    _POOL_TYPE::NonPagedPool,
-    DISPATCH_LEVEL, NTSTATUS, PHYSICAL_ADDRESS, PVOID, SIZE_T, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_LEVEL, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, ULONG,
+    DISPATCH_LEVEL, NTSTATUS, PHYSICAL_ADDRESS, POOL_FLAG_NON_PAGED, PVOID, SIZE_T,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_LEVEL, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    ULONG,
     ntddk::{
         ExAllocatePool2, ExFreePool, KeGetCurrentIrql, MmAllocateContiguousMemory,
         MmFreeContiguousMemory, MmFreeNonCachedMemory, MmGetPhysicalAddress,
@@ -20,8 +14,6 @@ use wdk_sys::{
 
 use crate::{
     POOL_TAG_HYPERVISOR,
-    error::HypervisorError,
-    globals,
     memory::AllocationType::Freed,
     processor::{Ia32VmxBasicMsr, MSR_IA32_VMX_BASIC, read_msr, vmptrld, vmx_on},
     vmx::VMM_STACK_SIZE,
@@ -179,9 +171,25 @@ impl Drop for ManagedPtr {
 }
 
 impl VirtualMachineState {
-    pub fn set_vmm_stack_address(&mut self, addr: *mut u64, allocation_type: AllocationType) {
-        self.vmm_stack.address = addr;
-        self.vmm_stack.allocation_type = allocation_type;
+    pub fn allocate_vmm_stack(&mut self, processor_id: usize) -> NTSTATUS {
+        let vmm_stack_va = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED as _,
+                VMM_STACK_SIZE,
+                POOL_TAG_HYPERVISOR,
+            )
+        };
+        if vmm_stack_va.is_null() {
+            println!("[-] Failed to allocate VMM stack for logical processor {processor_id}");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        self.vmm_stack = ManagedPtr {
+            address: vmm_stack_va.cast(),
+            allocation_type: AllocationType::Pool,
+        };
+        println!("[i] VMM stack for logical processor {processor_id}: {vmm_stack_va:p}");
+        STATUS_SUCCESS
     }
 
     pub fn get_vmm_stack_address(&self) -> Option<*mut u64> {
@@ -294,24 +302,4 @@ pub fn allocate_vmx_region(
     }
 
     STATUS_SUCCESS
-}
-
-fn allocate_vmm_stack(processor_id: u32) -> anyhow::Result<()> {
-    let vmm_stack_va =
-        unsafe { ExAllocatePool2(NonPagedPool as _, VMM_STACK_SIZE, POOL_TAG_HYPERVISOR) };
-    ensure!(!vmm_stack_va.is_null());
-
-    // TODO actually this is unsafe we should protect the actual vec with a mutex
-    let p_guest_state = globals::GLOBALS.guest_state.load(SeqCst);
-    ensure!(!p_guest_state.is_null());
-
-    let state_by_id = unsafe { (&mut (*p_guest_state)).get_mut(processor_id as usize) }
-        .ok_or(HypervisorError::InvalidPtr(None))?;
-    
-    // Note, will be free'd by RAII
-    state_by_id.set_vmm_stack_address(vmm_stack_va as _, AllocationType::Pool);
-
-    println!("[i] VMM stack for logical processor {processor_id}: {vmm_stack_va:p}");
-
-    Ok(())
 }

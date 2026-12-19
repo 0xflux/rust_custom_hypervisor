@@ -10,18 +10,16 @@ use anyhow::{Result, ensure};
 use bitfield::bitfield;
 use wdk::{nt_success, paged_code, println};
 use wdk_sys::{
-    BOOLEAN, FALSE, KAFFINITY, NTSTATUS, PAGE_SIZE, POOL_FLAG_NON_PAGED, PUCHAR,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
-    STATUS_REQUEST_ABORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32,
-    ULONG64, USHORT,
+    BOOLEAN, FALSE, KAFFINITY, NTSTATUS, PAGE_SIZE, PUCHAR, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_REQUEST_ABORTED, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32, ULONG64, USHORT,
     ntddk::{
-        ExAllocatePool2, KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx,
-        KeSetSystemAffinityThreadEx, MmAllocateNonCachedMemory,
+        KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx, KeSetSystemAffinityThreadEx,
+        MmAllocateNonCachedMemory,
     },
 };
 
 use crate::{
-    POOL_TAG_HYPERVISOR,
     globals::GLOBALS,
     memory::{
         AllocationType, VirtualMachineState, VmxRegionTypeForAllocation, allocate_vmx_region,
@@ -759,6 +757,11 @@ pub fn start_vmx() -> NTSTATUS {
         println!("==============================================================");
         println!("[i] Current thread is executing in {i}th logical processor.");
 
+        status = vm_state.allocate_vmm_stack(i);
+        if !nt_success(status) {
+            break;
+        }
+
         enable_vmx_operation();
         println!("[+] VMX Operation enabled.");
 
@@ -834,22 +837,10 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     }
     let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(affinity_mask) });
 
-    //
-    // Allocate stack for the VM Exit handler
-    //
-    let vmm_stack_va = unsafe {
-        ExAllocatePool2(
-            POOL_FLAG_NON_PAGED as _,
-            VMM_STACK_SIZE,
-            POOL_TAG_HYPERVISOR,
-        )
+    let Some(vmm_stack_va) = entry.get_vmm_stack_address() else {
+        println!("[-] Missing VMM stack for logical processor {processor_id}");
+        return STATUS_INVALID_PARAMETER;
     };
-    if vmm_stack_va.is_null() {
-        println!("[-] Failed to allocate vmm stack.");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // Memory is already zeroed, no need to repeat.
-    entry.set_vmm_stack_address(vmm_stack_va as _, AllocationType::Pool);
     // Reserve an aligned slot at the top for launch_guest's saved Windows RSP.
     let host_stack_top = vmm_stack_va as u64 + VMM_STACK_SIZE - 16;
 
