@@ -15,7 +15,7 @@ use wdk_sys::{
 use crate::{
     POOL_TAG_HYPERVISOR,
     memory::AllocationType::Freed,
-    processor::{Ia32VmxBasicMsr, MSR_IA32_VMX_BASIC, read_msr, vmptrld, vmx_on},
+    processor::{Ia32VmxBasicMsr, MSR_IA32_VMX_BASIC, read_msr, vmx_on},
     vmx::VMM_STACK_SIZE,
 };
 
@@ -217,6 +217,10 @@ impl VirtualMachineState {
         self.msr_bitmap_physical = addr
     }
 
+    pub fn get_msr_physical(&self) -> u64 {
+        self.msr_bitmap_physical as u64
+    }
+
     pub fn get_physical_address_vmxon_region(&self) -> u64 {
         self.vmxon_region.p_aligned_physical_buffer
     }
@@ -291,11 +295,6 @@ pub fn allocate_vmx_region(
                 guest_state.vmxon_region = vmx_allocation_region;
             }
             VmxRegionTypeForAllocation::Vmcs => {
-                if vmptrld(&raw mut vmx_allocation_region.p_aligned_physical_buffer as _).is_err() {
-                    return STATUS_UNSUCCESSFUL;
-                }
-
-                println!("[+] vmxon instruction executed successfully");
                 guest_state.vmcs_region = vmx_allocation_region;
             }
         }

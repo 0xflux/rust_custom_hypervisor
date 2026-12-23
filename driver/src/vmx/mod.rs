@@ -14,8 +14,8 @@ use wdk_sys::{
     STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_REQUEST_ABORTED, STATUS_SUCCESS,
     STATUS_UNSUCCESSFUL, TRUE, UCHAR, ULONG, ULONG32, ULONG64, USHORT,
     ntddk::{
-        KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx, KeSetSystemAffinityThreadEx,
-        MmAllocateNonCachedMemory,
+        KeLowerIrql, KeQueryActiveProcessors, KeRevertToUserAffinityThreadEx,
+        KeSetSystemAffinityThreadEx, KfRaiseIrql, MmAllocateNonCachedMemory,
     },
 };
 
@@ -47,7 +47,7 @@ use crate::{
             VM_ENTRY_CONTROLS, VM_ENTRY_INTR_INFO_FIELD, VM_ENTRY_MSR_LOAD_COUNT, VM_EXIT_CONTROLS,
             VM_EXIT_MSR_LOAD_COUNT, VM_EXIT_MSR_STORE_COUNT, VMCS_LINK_POINTER,
         },
-        vmexit::{EXIT_REASON_HLT, VM_EXIT_RETURN, asm_vmexit_handler, launch_guest},
+        vmexit::{asm_vmexit_handler, restore_state, save_state},
     },
 };
 
@@ -98,6 +98,9 @@ const CPU_BASED_CTL2_ENABLE_EPT: u32 = 0x2;
 const CPU_BASED_CTL2_RDTSCP: u32 = 0x8;
 const CPU_BASED_CTL2_ENABLE_VPID: u32 = 0x20;
 const CPU_BASED_CTL2_UNRESTRICTED_GUEST: u32 = 0x80;
+const CPU_BASED_CTL2_ENABLE_INVPCID: u32 = 1 << 12;
+const CPU_BASED_CTL2_ENABLE_XSAVES: u32 = 1 << 20;
+const CPU_BASED_CTL2_ENABLE_USER_WAIT_PAUSE: u32 = 1 << 26;
 const CPU_BASED_CTL2_ENABLE_VMFUNC: u32 = 0x2000;
 
 //
@@ -450,7 +453,7 @@ bitfield! {
     pub u32, high, set_high: 63, 32;
 }
 
-fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
+fn set_up_vmcs(guest_stack: u64, host_stack_top: u64, msr_bitmap: u64) -> Result<()> {
     //
     // configure host Segment Registers
     //
@@ -512,12 +515,10 @@ fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
     vmx_vmwrite(GUEST_INTERRUPTIBILITY_INFO as _, 0)?;
     vmx_vmwrite(GUEST_ACTIVITY_STATE as _, 0)?;
 
-    // These fields enable and disable some essential features of the guest, e.g., we can configure VMCS to
-    // cause a VM-Exit whenever execution of HLT instruction is detected (in guest).
     vmx_vmwrite(
         CPU_BASED_VM_EXEC_CONTROL as _,
         adjust_controls(
-            CPU_BASED_HLT_EXITING | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
+            CPU_BASED_ACTIVATE_MSR_BITMAP | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
             MSR_IA32_VMX_PROCBASED_CTLS,
         )
         .into(),
@@ -525,11 +526,15 @@ fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
     vmx_vmwrite(
         SECONDARY_VM_EXEC_CONTROL as _,
         adjust_controls(
-            CPU_BASED_CTL2_RDTSCP, /* | CPU_BASED_CTL2_ENABLE_EPT*/
+            CPU_BASED_CTL2_RDTSCP
+                | CPU_BASED_CTL2_ENABLE_INVPCID
+                | CPU_BASED_CTL2_ENABLE_XSAVES
+                | CPU_BASED_CTL2_ENABLE_USER_WAIT_PAUSE,
             MSR_IA32_VMX_PROCBASED_CTLS2,
         )
         .into(),
     )?;
+    vmx_vmwrite(VMCS_FIELDS::MSR_BITMAP as _, msr_bitmap)?;
 
     vmx_vmwrite(
         PIN_BASED_VM_EXEC_CONTROL as _,
@@ -537,17 +542,17 @@ fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
     )?;
     vmx_vmwrite(
         VM_EXIT_CONTROLS as _,
-        adjust_controls(
-            VM_EXIT_IA32E_MODE | VM_EXIT_ACK_INTR_ON_EXIT,
-            MSR_IA32_VMX_EXIT_CTLS,
-        )
-        .into(),
+        adjust_controls(VM_EXIT_IA32E_MODE, MSR_IA32_VMX_EXIT_CTLS).into(),
     )?;
     vmx_vmwrite(
         VM_ENTRY_CONTROLS as _,
         adjust_controls(VM_ENTRY_IA32E_MODE, MSR_IA32_VMX_ENTRY_CTLS).into(),
     )?;
 
+    vmx_vmwrite(VMCS_FIELDS::CR0_GUEST_HOST_MASK as _, 0)?;
+    vmx_vmwrite(VMCS_FIELDS::CR4_GUEST_HOST_MASK as _, 0)?;
+    vmx_vmwrite(VMCS_FIELDS::CR0_READ_SHADOW as _, 0)?;
+    vmx_vmwrite(VMCS_FIELDS::CR4_READ_SHADOW as _, 0)?;
     vmx_vmwrite(CR3_TARGET_COUNT as _, 0)?;
     vmx_vmwrite(CR3_TARGET_VALUE0 as _, 0)?;
     vmx_vmwrite(CR3_TARGET_VALUE1 as _, 0)?;
@@ -624,8 +629,8 @@ fn set_up_vmcs(guest_address: u64, host_stack_top: u64) -> Result<()> {
     // RIP and RSP for host when VMRESUME/VMXOFF, RIP=our handler, RSP=the stack we created
     //
 
-    vmx_vmwrite(GUEST_RSP as _, guest_address)?;
-    vmx_vmwrite(GUEST_RIP as _, guest_address)?;
+    vmx_vmwrite(GUEST_RSP as _, guest_stack)?;
+    vmx_vmwrite(GUEST_RIP as _, restore_state as *const () as u64)?;
     vmx_vmwrite(VMCS_FIELDS::HOST_RSP as _, host_stack_top)?;
     vmx_vmwrite(HOST_RIP as _, asm_vmexit_handler as *const () as u64)?;
     Ok(())
@@ -718,6 +723,14 @@ impl Drop for ProcessorAffinity {
     }
 }
 
+fn vmx_fixed_bits_valid() -> bool {
+    let fixed = |value, low: u32, high: u32| (value | read_msr(low as _)) & read_msr(high as _);
+    let cr0 = __readcr0();
+    let cr4 = __readcr4() | (1 << 13); // CR4.VMXE set by `enable_vmx_operation``
+    fixed(cr0, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1) == cr0
+        && fixed(cr4, MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1) == cr4
+}
+
 pub fn start_vmx() -> NTSTATUS {
     paged_code!();
 
@@ -762,6 +775,10 @@ pub fn start_vmx() -> NTSTATUS {
             break;
         }
 
+        if !vmx_fixed_bits_valid() {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
         enable_vmx_operation();
         println!("[+] VMX Operation enabled.");
 
@@ -792,6 +809,15 @@ pub fn start_vmx() -> NTSTATUS {
         .store(Box::into_raw(Box::new(processor_regions)), SeqCst);
     if !nt_success(status) {
         stop_vmx();
+        return status;
+    }
+    for i in 0..processor_slots {
+        if active_processors & (1u64 << i) != 0 {
+            status = launch_vm(i);
+            if !nt_success(status) {
+                break;
+            }
+        }
     }
     status
 }
@@ -814,7 +840,7 @@ pub fn stop_vmx() {
 }
 
 // TODO thread safety mut access for guest_state[i]?
-pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
+fn launch_vm(processor_id: u32) -> NTSTATUS {
     println!("================================================");
     println!("Launching VM!");
 
@@ -841,7 +867,6 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
         println!("[-] Missing VMM stack for logical processor {processor_id}");
         return STATUS_INVALID_PARAMETER;
     };
-    // Reserve an aligned slot at the top for launch_guest's saved Windows RSP.
     let host_stack_top = vmm_stack_va as u64 + VMM_STACK_SIZE - 16;
 
     //
@@ -867,6 +892,17 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     }
     entry.set_msr_physical(physical_msr as _);
 
+    let old_irql = unsafe { KfRaiseIrql(wdk_sys::DISPATCH_LEVEL as _) };
+    let status = save_state(entry, host_stack_top);
+    unsafe { KeLowerIrql(old_irql) };
+    status
+}
+
+extern "C" fn virtualise_current_system(
+    entry: &VirtualMachineState,
+    host_stack_top: u64,
+    guest_stack: u64,
+) -> NTSTATUS {
     //
     // Clear the VMCS state and load VMCS (set the current VMCS)
     //
@@ -880,7 +916,7 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     }
 
     println!("[i] Setting up VMCS.");
-    if let Err(e) = set_up_vmcs(guest_address, host_stack_top) {
+    if let Err(e) = set_up_vmcs(guest_stack, host_stack_top, entry.get_msr_physical()) {
         println!("[-] Failed to set up VMCS: {e:?}");
         return STATUS_REQUEST_ABORTED;
     }
@@ -888,32 +924,17 @@ pub fn launch_vm(processor_id: u32, guest_address: u64) -> NTSTATUS {
     VMX_LAUNCH_RFLAGS.store(VMX_NOT_RECORDED, SeqCst);
     VMX_LAUNCH_ERROR.store(VMX_NOT_RECORDED, SeqCst);
     VMX_FIRST_EXIT_REASON.store(VMX_NOT_RECORDED, SeqCst);
-    println!("[i] Executing VMLAUNCH for the HLT guest");
 
-    let outcome = launch_guest(host_stack_top);
-    if outcome & VM_EXIT_RETURN == 0 {
-        let rflags = outcome;
-        let error = if rflags & 0x40 != 0 {
-            vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64).unwrap_or(VMX_READ_FAILED)
-        } else {
-            VMX_NOT_RECORDED
-        };
-        VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
-        VMX_LAUNCH_ERROR.store(error, SeqCst);
-        unsafe { asm!("vmxoff") };
-        *entry = VirtualMachineState::default();
-        println!("[-] VM entry instruction failed: flags={rflags:#x}, error={error:#x}");
-        return STATUS_REQUEST_ABORTED;
-    }
-
-    unsafe { asm!("vmxoff") };
-    *entry = VirtualMachineState::default();
-    let exit_reason = outcome as u32;
-    if exit_reason != EXIT_REASON_HLT {
-        println!("[-] VM stopped on unexpected exit: {exit_reason:#x}");
-        return STATUS_REQUEST_ABORTED;
-    }
-
-    println!("[+] Guest HLT exit handled; VMX operation stopped");
-    STATUS_SUCCESS
+    // Success continues at restore_state on the guest stack
+    let rflags: u64;
+    unsafe { asm!("vmlaunch", "pushfq", "pop {}", out(reg) rflags) };
+    let error = if rflags & 0x40 != 0 {
+        vmx_vmread(VMCS_FIELDS::VM_INSTRUCTION_ERROR as u64).unwrap_or(VMX_READ_FAILED)
+    } else {
+        VMX_NOT_RECORDED
+    };
+    VMX_LAUNCH_RFLAGS.store(rflags, SeqCst);
+    VMX_LAUNCH_ERROR.store(error, SeqCst);
+    println!("[-] VM entry instruction failed: flags={rflags:#x}, error={error:#x}");
+    STATUS_REQUEST_ABORTED
 }

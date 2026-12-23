@@ -94,27 +94,50 @@ enum ExitAction {
     Shutdown,
 }
 
-// https://rayanfam.com/topics/hypervisor-from-scratch-part-5/#saving-a-return-point
 #[unsafe(naked)]
-pub(super) extern "C" fn launch_guest(_host_stack_top: u64) -> u64 {
+pub(super) extern "C" fn save_state(
+    _entry: &crate::memory::VirtualMachineState,
+    _host_stack_top: u64,
+) -> wdk_sys::NTSTATUS {
     naked_asm!(
-        "pushfq",
-        "cli",
-        "push rbx",
-        "push rbp",
-        "push rsi",
-        "push rdi",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        // RCX is the VMCS HOST_RSP. Put the Windows continuation in its top slot.
-        "mov [rcx], rsp",
-        "vmlaunch",
-        "pushfq",
+        // RAX is the return slot. If we gucci VM entry returns STATUS_SUCCESS
+        "xor eax, eax",
+        "push rax", "push rcx", "push rdx", "push rbx",
+        "push rbp", "push rsi", "push rdi", "push r8",
+        "push r9", "push r10", "push r11", "push r12",
+        "push r13", "push r14", "push r15",
+        // shadow space
+        "sub rsp, 0x20",
+        "mov r8, rsp",
+        "call {virtualize}",
+        // FAILURE!
+        "mov [rsp + 0x90], rax",
+        "jmp {restore}",
+        virtualize = sym super::virtualise_current_system,
+        restore = sym restore_state,
+    );
+}
+
+#[unsafe(naked)]
+pub(super) extern "C" fn restore_state() {
+    naked_asm!(
+        "add rsp, 0x20",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rbp",
+        "pop rbx",
+        "pop rdx",
+        "pop rcx",
         "pop rax",
-        "jmp {restore_host}",
-        restore_host = sym restore_host_frame,
+        "ret",
     );
 }
 

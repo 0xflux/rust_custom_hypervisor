@@ -5,7 +5,7 @@ extern crate alloc;
 #[cfg(not(test))]
 extern crate wdk_panic;
 
-use core::{iter::once, ptr::null_mut, sync::atomic::Ordering::SeqCst};
+use core::{iter::once, ptr::null_mut};
 
 use alloc::vec::Vec;
 use shared::{
@@ -23,8 +23,8 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 use wdk_sys::{
     DEVICE_OBJECT, DO_BUFFERED_IO, DO_DEVICE_INITIALIZING, DRIVER_OBJECT, FILE_DEVICE_SECURE_OPEN,
     FILE_DEVICE_UNKNOWN, IO_NO_INCREMENT, IO_TYPE_DEVICE, IRP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE, NTSTATUS, PAGE_SIZE, PCUNICODE_STRING,
-    PDEVICE_OBJECT, PIO_STACK_LOCATION, PIRP, PUNICODE_STRING, STATUS_INVALID_DEVICE_REQUEST,
+    IRP_MJ_DEVICE_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE, NTSTATUS, PCUNICODE_STRING, PDEVICE_OBJECT,
+    PIO_STACK_LOCATION, PIRP, PUNICODE_STRING, STATUS_INVALID_DEVICE_REQUEST,
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, UNICODE_STRING,
     ntddk::{
         IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink,
@@ -35,7 +35,7 @@ use wdk_sys::{
 use crate::{
     ept::EptTables,
     globals::GLOBALS,
-    vmx::{launch_vm, start_vmx, stop_vmx},
+    vmx::{start_vmx, stop_vmx},
 };
 
 mod ept;
@@ -54,61 +54,13 @@ pub unsafe extern "system" fn driver_entry(
 ) -> NTSTATUS {
     println!("[i] Starting Hypervisor POC.");
 
-    let mut status = init_wdk_driver(driver, registry_path as *mut _);
+    let status = init_wdk_driver(driver, registry_path as *mut _);
     if !nt_success(status) {
         driver_exit(driver);
         return status;
     }
 
     println!("[+] Driver initialised correctly.");
-
-    status = EptTables::new();
-    if !nt_success(status) {
-        println!("[-] Failed to initialise EPT, failed with status: {status:#X}");
-        driver_exit(driver);
-        return status;
-    }
-
-    status = start_vmx();
-    if !nt_success(status) {
-        println!("[-] Failed to start VMX");
-        driver_exit(driver);
-        return status;
-    }
-
-    println!("[+] VMX operation started successfully.");
-
-    {
-        let p_tables = GLOBALS.ept_tables.load(SeqCst);
-        if p_tables.is_null() {
-            println!("[-] Invalid state of EPT Tables.");
-            driver_exit(driver);
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        let p_guest_mem = unsafe { (*p_tables).p_guest_memory };
-        if p_guest_mem.is_null() {
-            println!("[-] Invalid state of Guest Memory.");
-            driver_exit(driver);
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        let num_pages = unsafe { (*p_tables).guest_memory_num_pages };
-        for i in 0..(num_pages * PAGE_SIZE as usize) {
-            let tmp_asm: u8 = 0xF4;
-            unsafe { core::ptr::write_volatile((p_guest_mem as *mut u8).add(i), tmp_asm) };
-        }
-        println!(
-            "[+] Filled guest page tables with 0xF4. Addr 0: {:#X}",
-            unsafe { *(p_guest_mem as *mut u8) }
-        );
-
-        status = launch_vm(0, p_guest_mem as u64);
-        if !nt_success(status) {
-            driver_exit(driver);
-        }
-    }
-
     status
 }
 
@@ -248,13 +200,22 @@ unsafe extern "C" fn irp_write(_device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NT
 }
 
 unsafe extern "C" fn create_close(_device: *mut DEVICE_OBJECT, pirp: PIRP) -> NTSTATUS {
+    let create =
+        unsafe { (*IoGetCurrentIrpStackLocation(pirp)).MajorFunction } == IRP_MJ_CREATE as u8;
+    let mut status = STATUS_SUCCESS;
+    if create {
+        status = EptTables::new();
+        if nt_success(status) {
+            status = start_vmx();
+        }
+    }
     unsafe {
-        (*pirp).IoStatus.__bindgen_anon_1.Status = STATUS_SUCCESS;
+        (*pirp).IoStatus.__bindgen_anon_1.Status = status;
         (*pirp).IoStatus.Information = 0;
         IofCompleteRequest(pirp, IO_NO_INCREMENT as i8);
     }
 
-    STATUS_SUCCESS
+    status
 }
 
 extern "C" fn driver_exit(driver: *mut DRIVER_OBJECT) {
