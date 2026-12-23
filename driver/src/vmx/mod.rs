@@ -844,9 +844,6 @@ fn launch_vm(processor_id: u32) -> NTSTATUS {
     println!("================================================");
     println!("Launching VM!");
 
-    let Some(affinity_mask) = 1u64.checked_shl(processor_id) else {
-        return STATUS_INVALID_PARAMETER;
-    };
     paged_code!();
 
     let state = GLOBALS.guest_state.load(SeqCst);
@@ -861,8 +858,6 @@ fn launch_vm(processor_id: u32) -> NTSTATUS {
     if entry.get_virtual_address_vmxon_region().is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(affinity_mask) });
-
     let Some(vmm_stack_va) = entry.get_vmm_stack_address() else {
         println!("[-] Missing VMM stack for logical processor {processor_id}");
         return STATUS_INVALID_PARAMETER;
@@ -892,8 +887,16 @@ fn launch_vm(processor_id: u32) -> NTSTATUS {
     }
     entry.set_msr_physical(physical_msr as _);
 
+    run_on_processor(processor_id, || save_state(entry, host_stack_top))
+}
+
+fn run_on_processor(processor_id: u32, routine: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
+    let Some(affinity_mask) = 1u64.checked_shl(processor_id) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let _affinity = ProcessorAffinity(unsafe { KeSetSystemAffinityThreadEx(affinity_mask) });
     let old_irql = unsafe { KfRaiseIrql(wdk_sys::DISPATCH_LEVEL as _) };
-    let status = save_state(entry, host_stack_top);
+    let status = routine();
     unsafe { KeLowerIrql(old_irql) };
     status
 }
